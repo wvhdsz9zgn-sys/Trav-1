@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 import time
 from zoneinfo import ZoneInfo
 st.set_page_config(page_title="Trav AI", layout="wide")
-st.title("Trav AI")
+st.title("Trav AI 6.0")
 @st.cache_data(ttl=300)
 def fetch(path):
     url="https://www.atg.se/services/racinginfo/v1/api/"+path
@@ -114,12 +114,15 @@ st.warning('Experimentell modell. Inga verifierade prognoser.')
 sport=st.selectbox('Sport',['trav','galopp'])
 if sport=='trav':
     st.subheader('Hämta 1 000 historiska svenska travlopp')
-    st.caption('Hämtar avslutade lopp bakåt i tiden i omgångar om högst 40 API-anrop. Sparar delresultat i sessionen; ladda ner CSV som säkerhetskopia. Kuskstatistik och intjäning lämnas tomma tills tidskorrekta data finns.')
+    st.caption('Hämtar automatiskt upp till 1 000 avslutade lopp bakåt i tiden. Håll sidan öppen. Vid avbrott kan du fortsätta i samma session. Sparar delresultat i sessionen; ladda ner CSV som säkerhetskopia. Kuskstatistik och intjäning lämnas tomma tills tidskorrekta data finns.')
     allowed=st.checkbox('Jag har kontrollerat att datainsamlingen är tillåten enligt datakällans villkor')
     state=st.session_state.setdefault('history_v4',{'day':str(datetime.now(ZoneInfo('Europe/Stockholm')).date()-timedelta(days=1)),'queue':[],'rows':[],'count':0,'skipped':0})
     st.progress(min(state['count']/1000,1),text=f"{state['count']} / 1 000 godkända lopp; {state['skipped']} överhoppade")
-    if st.button('Hämta nästa omgång',disabled=not allowed or state['count']>=1000):
-        for _ in range(40):
+    auto_train = False
+    if st.button('Hämta 1 000 lopp och träna automatiskt',disabled=not allowed or state['count']>=1000):
+        progress=st.progress(state['count']/1000)
+        status=st.empty()
+        for _ in range(4000):
             if state['count']>=1000: break
             try:
                 time.sleep(2)
@@ -134,13 +137,16 @@ if sport=='trav':
                     if rows: state['rows'].extend(rows); state['count']+=1
                     else: state['skipped']+=1
                     state['queue'].pop(0)
+                progress.progress(min(state['count']/1000,1))
+                status.write(f"{state['count']} / 1 000 lopp; {state['skipped']} överhoppade; datum {state['day']}")
             except Exception as e:
                 st.error(f'Insamling pausad: {e}'); break
         st.write(f"Insamlade lopp: {state['count']}")
+        auto_train = state['count']>=1000
     if state['rows']:
         st.download_button('Spara historiska lopp (CSV)',pd.DataFrame(state['rows']).to_csv(index=False),'historiska_lopp.csv','text/csv')
 f=st.file_uploader('Historiska lopp (CSV)',type='csv')
-if f is None and sport=='trav' and st.session_state.get('history_v4',{}).get('count',0)>=1000:
+if sport=='trav' and (f is None or auto_train) and st.session_state.get('history_v4',{}).get('count',0)>=1000:
     import io
     f=io.StringIO(pd.DataFrame(st.session_state.history_v4['rows']).to_csv(index=False))
 if f:
@@ -159,7 +165,7 @@ if f:
         a,b=dates[int(len(dates)*.6)],dates[int(len(dates)*.8)]
         train=d[d.date<a]; cal=d[(d.date>=a)&(d.date<b)].copy(); test=d[d.date>=b].copy()
         if min(x.groupby(keys).ngroups for x in [cal,test])<100: raise ValueError('Minst 100 lopp i vardera kalibrerings- och testdelen krävs')
-        if st.button('Träna, kalibrera och validera'):
+        if st.button('Träna, kalibrera och validera') or (sport=='trav' and auto_train):
             m=CatBoostClassifier(iterations=350,depth=5,learning_rate=.04,verbose=False,random_seed=42,thread_count=2)
             usable=[c for c in features if train[c].nunique(dropna=True)>1]
             if not usable: raise ValueError("Inga användbara träningsvariabler")
