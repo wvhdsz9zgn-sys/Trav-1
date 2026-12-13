@@ -6,9 +6,16 @@ import urllib.request
 import json
 from datetime import datetime, timedelta
 import time
+from pathlib import Path
+ROOT=Path(__file__).resolve().parent
+@st.cache_resource
+def permanent_model():
+    meta=json.loads((ROOT/"model.json").read_text())
+    model=CatBoostClassifier(); model.load_model(str(ROOT/"model.cbm"))
+    return dict(meta,model=model,last_date=pd.Timestamp(meta["last_date"]))
 from zoneinfo import ZoneInfo
 st.set_page_config(page_title="Trav AI", layout="wide")
-st.title("Trav AI 6.0")
+st.title("Trav AI 7.0")
 @st.cache_data(ttl=300)
 def fetch(path):
     url="https://www.atg.se/services/racinginfo/v1/api/"+path
@@ -34,6 +41,11 @@ def parse_history(race, day, rid, live=False):
 
 def live_prediction(race, day, rid, calendar):
     bundle=st.session_state.get('trained_trav')
+    if not bundle:
+        try: bundle=permanent_model()
+        except Exception as e: st.warning(f'Modellfil saknas: {e}'); return
+    if bundle.get('baseline') is not None and bundle['loss']>=bundle['baseline']:
+        st.warning('Prognos spärrad: det oberoende testet slog inte slumpbaslinjen.'); return
     if not bundle:
         st.info('Träna och validera travmodellen först under Modellträning.'); return
     if race.get('status') not in ('upcoming','bettable') or not race.get('startTime'):
@@ -83,32 +95,39 @@ if page=="Tävlingskalender":
     saved=st.session_state.get("calendar")
     if saved and saved[0]==str(day):
         data=saved[1]
-        races=[r for t in data.get("tracks",[]) for r in t.get("races",[])] if isinstance(data,dict) else []
-        if isinstance(races,dict): races=list(races.values())
-        races=[r for r in races if isinstance(r,dict) and r.get("id")]
-        if races:
-            options={str(r["id"]):str(r.get("name") or r["id"]) for r in races}
-            rid=st.selectbox("Lopp",list(options),format_func=options.get)
-            if st.button("Visa startlista och prognos"):
-                st.session_state["selected_race"]=(str(day),rid)
-            if st.session_state.get("selected_race")== (str(day),rid):
-                try:
-                    race=fetch("races/"+rid+"/extended")
-                    starts=race.get("starts",[])
-                    rows=[]
-                    for a in starts:
-                        if not isinstance(a,dict): continue
-                        h=a.get("horse") or {}; driver=a.get("driver") or {}
-                        rows.append({"Nr":a.get("number"),"Häst":h.get("name"),"Kusk":driver.get("name") or " ".join(str(driver.get(k) or "") for k in ("firstName","lastName")),"Struken":a.get("scratched"),"Placering":(a.get("result") or {}).get("place")})
-                    if rows: st.dataframe(pd.DataFrame(rows),hide_index=True)
-                    else: st.warning("Ingen startlista kunde tolkas.")
-                    with st.expander("Källdata"): st.json(race)
-                    if race.get("sport")=="trot": live_prediction(race,str(day),rid,data)
-                    else: st.info("Liveprognos stöds endast för trav.")
-                except Exception as e: st.error(f"Startlistan kunde inte hämtas: {e}")
-        else: st.warning("Inga lopp kunde tolkas ur kalendern.")
+        options={}
+        for track in data.get('tracks',[]):
+            for r in track.get('races',[]):
+                if isinstance(r,dict) and r.get('id'):
+                    rid=str(r['id']); options[rid]=f"{track.get('name') or track.get('id')} – lopp {r.get('number') or rid.split('_')[-1]}"
+        pools={}
+        for kind, entries in data.get('games',{}).items():
+            for game in entries if isinstance(entries,list) else []:
+                if isinstance(game,dict) and game.get('id') and kind.upper() in ('V64','V65','V75','V85','V86','V4','V5'):
+                    ids=[str(r.get('id')) if isinstance(r,dict) else str(r) for r in game.get('races',[])]
+                    if ids: pools[str(game['id'])]=(kind,ids)
+        selection=st.selectbox('Spelform / omgång',['Alla lopp']+list(pools),format_func=lambda x:x if x=='Alla lopp' else f"{pools[x][0]} – {options.get(pools[x][1][0],x)}")
+        ids=list(options) if selection=='Alla lopp' else pools[selection][1]
+        if ids:
+            labels={rid:options.get(rid,rid) if selection=='Alla lopp' else f"{pools[selection][0]}-{i+1} – {options.get(rid,rid)}" for i,rid in enumerate(ids)}
+            chosen=st.selectbox('Lopp',['Samtliga avdelningar']+ids,format_func=lambda x:labels.get(x,x))
+            if st.button('Visa startlista och prognos'): st.session_state.selected_race=(str(day),selection,chosen)
+            if st.session_state.get('selected_race')==(str(day),selection,chosen):
+                for rid in ids if chosen=='Samtliga avdelningar' else [chosen]:
+                    st.subheader(labels[rid])
+                    try:
+                        race=fetch('races/'+rid+'/extended')
+                        st.dataframe(pd.DataFrame([{'Nr':a.get('number'),'Häst':(a.get('horse') or {}).get('name'),'Struken':a.get('scratched')} for a in race.get('starts',[])]),hide_index=True)
+                        if race.get('sport') in ('trot','trav'): live_prediction(race,str(day),rid,data)
+                        else: st.info('Liveprognos stöds endast för trav.')
+                    except Exception as e: st.error(f'Startlistan kunde inte hämtas: {e}')
+        else: st.warning('Inga lopp kunde tolkas.')
         with st.expander("Kalenderns källdata"): st.json(data)
-    st.caption("Prognoser kräver en tränad modell i aktuell session.")
+    try:
+        meta=permanent_model()
+        st.caption(f"Permanent modell: {meta['test_races']} testlopp. Log loss {meta['loss']:.4f}, slump {meta['baseline']:.4f}.")
+        if meta['loss']>=meta['baseline']: st.warning('Modellen är sparad men inte godkänd för liveprognoser.')
+    except Exception as e: st.warning(f'Modellfil saknas: {e}')
     st.stop()
 st.warning('Experimentell modell. Inga verifierade prognoser.')
 sport=st.selectbox('Sport',['trav','galopp'])
@@ -146,6 +165,7 @@ if sport=='trav':
     if state['rows']:
         st.download_button('Spara historiska lopp (CSV)',pd.DataFrame(state['rows']).to_csv(index=False),'historiska_lopp.csv','text/csv')
 f=st.file_uploader('Historiska lopp (CSV)',type='csv')
+if f is None and sport=='trav' and (ROOT/'historiska_lopp.csv').exists(): f=ROOT/'historiska_lopp.csv'
 if sport=='trav' and (f is None or auto_train) and st.session_state.get('history_v4',{}).get('count',0)>=1000:
     import io
     f=io.StringIO(pd.DataFrame(st.session_state.history_v4['rows']).to_csv(index=False))
